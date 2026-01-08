@@ -8,8 +8,18 @@
 #include "libavutil/imgutils.h"
 #include "libavutil/log.h"
 #include "libavutil/opt.h"
+#include "libavutil/mem.h"
 
 #include "version.h"
+
+//compatibility with ffmpeg 8.0+. FF_PROFILE renamed with AV_PROFILE
+#if (LIBAVCODEC_VERSION_MAJOR >= 62 && LIBAVCODEC_VERSION_MINOR>= 11) || (LIBAVCODEC_VERSION_MAJOR >= 100)
+#define FF_PROFILE_H264_INTRA AV_PROFILE_H264_INTRA
+#define FF_PROFILE_UNKNOWN AV_PROFILE_UNKNOWN
+#define FF_PROFILE_H264_HIGH AV_PROFILE_H264_HIGH
+#define FF_PROFILE_H264_BASELINE AV_PROFILE_H264_BASELINE
+#define FF_PROFILE_H264_MAIN AV_PROFILE_H264_MAIN
+#endif
 
 #if (LIBAVCODEC_VERSION_MAJOR >= 58 && LIBAVCODEC_VERSION_MINOR>= 134) || (LIBAVCODEC_VERSION_MAJOR >= 59)
 #define NVMPI_FF_NEW_API
@@ -19,11 +29,17 @@
 #include "codec_internal.h"
 #endif
 
+static const AVRational NVENC_TIMEBASE = {1, 1000000};
+
+#define OPT_packet_pool_size_MIN 1
+#define OPT_packet_pool_size_MAX 32
+#define OPT_packet_pool_size_DEFAULT 5
 
 typedef struct {
 	const AVClass *class;
 	nvmpictx* ctx;
 	int num_capture_buffers;
+	int packet_pool_size;
 	int profile;
 	int level;
 	int rc;
@@ -143,6 +159,7 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
 	param.profile=nvmpi_context->profile& ~FF_PROFILE_H264_INTRA;
 	param.level=nvmpi_context->level;
 	param.capture_num=nvmpi_context->num_capture_buffers;
+	//param.packet_pool_size=nvmpi_context->packet_pool_size;
 	param.hw_preset_type=nvmpi_context->preset;
 	param.insert_spspps_idr=(avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER)?0:1;
 	
@@ -172,9 +189,9 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
 
 	}
 
-	//TODO should replace it
-	if ((avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) && (avctx->codec->id == AV_CODEC_ID_H264)){
-
+	//TODO should replace it. must gen extradata directly without calling for encoder
+	if ((avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) && (avctx->codec->id == AV_CODEC_ID_H264 || avctx->codec->id == AV_CODEC_ID_H265))
+	{
 		uint8_t *dst[4];
 		int linesize[4];
 		nvFrame _nvframe={0};
@@ -182,13 +199,17 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
 		nvmpictx *_ctx;
 		int i;
 		int ret;
+		int64_t shiftPts = 1000000/param.fps_n;
+		if(avctx->codec->id == AV_CODEC_ID_H264) param.codingType = NV_VIDEO_CodingH264;
+		else param.codingType = NV_VIDEO_CodingHEVC;
 		av_image_alloc(dst, linesize,avctx->width,avctx->height,avctx->pix_fmt,1);
 
-		nvmpi_context->ctx = nvmpi_create_encoder(NV_VIDEO_CodingH264,&param);
+		nvmpi_context->ctx = nvmpi_create_encoder(&param);
 		_ctx = nvmpi_context->ctx;
 		//TODO error handling. if(!_ctx)
-		nvmpienc_initPktPool(avctx,nvmpi_context->num_capture_buffers);
+		nvmpienc_initPktPool(avctx,nvmpi_context->packet_pool_size);
 		i=0;
+		_nvframe.timestamp=0;
 
 		while(true)
 		{
@@ -198,6 +219,10 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
 			_nvframe.payload_size[0]=linesize[0]*avctx->height;
 			_nvframe.payload_size[1]=linesize[1]*avctx->height/2;
 			_nvframe.payload_size[2]=linesize[2]*avctx->height/2;
+			_nvframe.linesize[0]=linesize[0];
+			_nvframe.linesize[1]=linesize[1];
+			_nvframe.linesize[2]=linesize[2];
+			_nvframe.timestamp+=shiftPts;
 
 			nvmpi_encoder_put_frame(_ctx,&_nvframe);
 
@@ -206,9 +231,23 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
 			if(ret<0)
 				continue;
 
-			//find idr index 0x0000000165
-			while((nPkt->payload[i]!=0||nPkt->payload[i+1]!=0||nPkt->payload[i+2]!=0||nPkt->payload[i+3]!=0x01||nPkt->payload[i+4]!=0x65))
+			//find idr index
+			while(i<nPkt->payload_size)
 			{
+				//check if nal start code
+				if(nPkt->payload[i] == 0 && nPkt->payload[i+1] == 0 && nPkt->payload[i+2] == 0 && nPkt->payload[i+3] == 0x01)
+				{
+					if(param.codingType == NV_VIDEO_CodingH264)
+					{
+						//h264 idr
+						if(nPkt->payload[i+4] == 0x65) break;
+					}
+					else // NV_VIDEO_CodingHEVC:
+					{
+						//h265 idr
+						if(nPkt->payload[i+4] == 0x26 || nPkt->payload[i+4] == 0x28) break;
+					}
+				}
 				i++;
 			}
 
@@ -235,7 +274,7 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
 			if(ret < 0)
 			{
 				if(ret == -2) break; //got eos
-				usleep(1000);
+				//usleep(1000);
 				continue;
 			}
 			nvmpienc_nvPacket_free(nPkt);
@@ -251,17 +290,19 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
 
 	if(avctx->codec->id == AV_CODEC_ID_H264)
 	{
-		nvmpi_context->ctx=nvmpi_create_encoder(NV_VIDEO_CodingH264,&param);
+		param.codingType = NV_VIDEO_CodingH264;
+		nvmpi_context->ctx=nvmpi_create_encoder(&param);
 	}
 	else if(avctx->codec->id == AV_CODEC_ID_HEVC)
 	{
-		nvmpi_context->ctx=nvmpi_create_encoder(NV_VIDEO_CodingHEVC,&param);
+		param.codingType = NV_VIDEO_CodingHEVC;
+		nvmpi_context->ctx=nvmpi_create_encoder(&param);
 	}
 	//else TODO
 	
 	if(nvmpi_context->ctx)
 	{
-		nvmpienc_initPktPool(avctx,nvmpi_context->num_capture_buffers);
+		nvmpienc_initPktPool(avctx,nvmpi_context->packet_pool_size);
 	}
 	//TODO error handling. if(!nvmpi_context->ctx)
 
@@ -291,7 +332,9 @@ static int ff_nvmpi_send_frame(AVCodecContext *avctx,const AVFrame *frame)
 		_nvframe.linesize[1]=frame->linesize[1];
 		_nvframe.linesize[2]=frame->linesize[2];
 
-		_nvframe.timestamp=frame->pts;
+		//_nvframe.timestamp=frame->pts;
+		_nvframe.timestamp=av_rescale_q(frame->pts, avctx->time_base, NVENC_TIMEBASE);
+		//_nvframe.timestamp=frame->pts*avctx->time_base.num*1000*1000/avctx->time_base.den;
 
 		res=nvmpi_encoder_put_frame(nvmpi_context->ctx,&_nvframe);
 
@@ -323,7 +366,8 @@ static int ff_nvmpi_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
 	}
 	
 	aPkt = (AVPacket*)(nPkt->privData);
-	aPkt->dts=aPkt->pts=nPkt->pts;
+	//aPkt->dts=aPkt->pts=nPkt->pts;
+	aPkt->dts = aPkt->pts = av_rescale_q(nPkt->pts, NVENC_TIMEBASE, avctx->time_base);
 	av_shrink_packet(aPkt, nPkt->payload_size);
 	if(nPkt->flags& AV_PKT_FLAG_KEY) aPkt->flags = AV_PKT_FLAG_KEY;
 	av_packet_move_ref(pkt, aPkt);
@@ -418,7 +462,7 @@ static av_cold int nvmpi_encode_close(AVCodecContext *avctx)
 			if(ret < 0)
 			{
 				if(ret == -2) break; //got eos
-				usleep(1000);
+				//usleep(1000);
 				continue;
 			}
 			nvmpienc_nvPacket_free(nPkt);
@@ -456,7 +500,8 @@ static const AVCodecDefault defaults[] = {
 #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
 
 static const AVOption options[] = {
-	{ "num_capture_buffers", "Number of buffers in the capture context", OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 10 }, 1, 32, AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM },
+	{ "num_capture_buffers", "Number of buffers in the capture context", OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 10 }, 1, 32, VE, "num_capture_buffers" },
+	{ "packet_pool_size", "Number of packets that could be buffered in the encoder before user must read it with avcodec_receive_packet()", OFFSET(packet_pool_size), AV_OPT_TYPE_INT, {.i64 = OPT_packet_pool_size_DEFAULT }, OPT_packet_pool_size_MIN, OPT_packet_pool_size_MAX, VE, "packet_pool_size" },
 	/// Profile,
 
 	{ "profile",  "Set the encoding profile", OFFSET(profile), AV_OPT_TYPE_INT,   { .i64 = FF_PROFILE_UNKNOWN },       FF_PROFILE_UNKNOWN, FF_PROFILE_H264_HIGH, VE, "profile" },

@@ -16,6 +16,10 @@
 	std::cout<< message;                         \
 }
 
+#define OUTPLANE_MEMTYPE_MMAP 0
+#define OUTPLANE_MEMTYPE_DMA 1
+#define OUTPLANE_MEMTYPE OUTPLANE_MEMTYPE_MMAP
+
 using namespace std;
 
 struct nvmpictx
@@ -53,7 +57,7 @@ struct nvmpictx
 
 	NvVideoEncoder *enc;
 	NVMPI_bufPool<nvPacket*>* pktPool;
-	//int output_plane_fd[32]; //TODO
+	int *output_plane_fd; //array to store dmabuf fd's
 };
 
 
@@ -70,7 +74,7 @@ static bool encoder_capture_plane_dq_callback(struct v4l2_buffer *v4l2_buf, NvBu
 	if (buffer->planes[0].bytesused == 0)
 	{
 		ctx->capPlaneGotEOS = true;
-		cout << "Got 0 size buffer in capture \n";
+		//cout << "Got 0 size buffer in capture \n"; //TODO  log it
 		return false;
 	}
 	
@@ -89,7 +93,8 @@ static bool encoder_capture_plane_dq_callback(struct v4l2_buffer *v4l2_buf, NvBu
 	else
 	{
 		pkt->pts = (v4l2_buf->timestamp.tv_usec % 1000000) + (v4l2_buf->timestamp.tv_sec * 1000000UL);
-		pkt->flags|= 0x0001;//AV_PKT_FLAG_KEY 0x0001
+		//AV_PKT_FLAG_KEY 0x0001. if current packet is keyframe then enc_metadata.KeyFrame should be 0x1, so it should be OK to just assign value
+		pkt->flags = enc_metadata.KeyFrame;
 		pkt->payload_size = buffer->planes[0].bytesused;
 		memcpy(pkt->payload, buffer->planes[0].data, pkt->payload_size);
 		
@@ -106,7 +111,7 @@ static bool encoder_capture_plane_dq_callback(struct v4l2_buffer *v4l2_buf, NvBu
 	return true;
 }
 
-/*
+#if (OUTPLANE_MEMTYPE == OUTPLANE_MEMTYPE_DMA)
 static int setup_output_dmabuf(nvmpictx *ctx, uint32_t num_buffers )
 {
     int ret=0;
@@ -124,6 +129,7 @@ static int setup_output_dmabuf(nvmpictx *ctx, uint32_t num_buffers )
         cParams.height = ctx->height;
         cParams.layout = NVBUF_LAYOUT_PITCH;
         
+        /*
         switch (ctx->cs)
         {
             case V4L2_COLORSPACE_REC709:
@@ -168,6 +174,7 @@ static int setup_output_dmabuf(nvmpictx *ctx, uint32_t num_buffers )
                 cParams.colorFormat = NVBUF_COLOR_FORMAT_NV12_10LE;
             }
         }
+        */
         
         cParams.colorFormat = NVBUF_COLOR_FORMAT_YUV420;
         cParams.memtag = NvBufSurfaceTag_VIDEO_ENC;
@@ -183,10 +190,9 @@ static int setup_output_dmabuf(nvmpictx *ctx, uint32_t num_buffers )
     }
     return ret;
 }
-*/
+#endif
 
-
-nvmpictx* nvmpi_create_encoder(nvCodingType codingType,nvEncParam * param)
+nvmpictx* nvmpi_create_encoder(nvEncParam* param)
 {
 	int ret;
 	log_level = LOG_LEVEL_INFO;
@@ -205,6 +211,9 @@ nvmpictx* nvmpi_create_encoder(nvCodingType codingType,nvEncParam * param)
 	ctx->pktPool = new NVMPI_bufPool<nvPacket*>();
 	ctx->enable_extended_colorformat=false;
 	ctx->packets_num=param->capture_num;
+#if (OUTPLANE_MEMTYPE == OUTPLANE_MEMTYPE_DMA)
+	ctx->output_plane_fd = new int[ctx->packets_num];
+#endif
 	ctx->qmax=param->qmax;
 	ctx->qmin=param->qmin;
 	ctx->num_b_frames=param->max_b_frames;
@@ -285,7 +294,8 @@ nvmpictx* nvmpi_create_encoder(nvCodingType codingType,nvEncParam * param)
 			break;	
 	}
 
-	switch(param->hw_preset_type){
+	switch(param->hw_preset_type)
+	{
 		case 1:
 			ctx->hw_preset_type = V4L2_ENC_HW_PRESET_ULTRAFAST;
 			break;
@@ -309,9 +319,11 @@ nvmpictx* nvmpi_create_encoder(nvCodingType codingType,nvEncParam * param)
 	if(param->mode_vbr)
 		ctx->ratecontrol=V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
 
-	if(codingType==NV_VIDEO_CodingH264){
+	if(param->codingType==NV_VIDEO_CodingH264)
+	{
 		ctx->encoder_pixfmt=V4L2_PIX_FMT_H264;
-	}else if(codingType==NV_VIDEO_CodingHEVC){
+	}else if(param->codingType==NV_VIDEO_CodingHEVC)
+	{
 		ctx->encoder_pixfmt=V4L2_PIX_FMT_H265;
 	}
 	if(ctx->blocking_mode)
@@ -338,12 +350,13 @@ nvmpictx* nvmpi_create_encoder(nvCodingType codingType,nvEncParam * param)
 			ctx->raw_pixfmt = V4L2_PIX_FMT_YUV420M;
 	}
 
-	if (ctx->enableLossless && codingType == NV_VIDEO_CodingH264)
+	if (ctx->enableLossless && param->codingType == NV_VIDEO_CodingH264)
 	{
 		ctx->profile = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_PREDICTIVE;
 		ret = ctx->enc->setOutputPlaneFormat(V4L2_PIX_FMT_YUV444M, ctx->width,ctx->height);
 	}
-	else{
+	else
+	{
 		ret = ctx->enc->setOutputPlaneFormat(ctx->raw_pixfmt, ctx->width,ctx->height);
 	}
 
@@ -362,35 +375,40 @@ nvmpictx* nvmpi_create_encoder(nvCodingType codingType,nvEncParam * param)
 	ret=ctx->enc->setHWPresetType(ctx->hw_preset_type);
 	TEST_ERROR(ret < 0, "Could not set encoder HW Preset Type", ret);
 
-	if(ctx->num_reference_frames){
+	if(ctx->num_reference_frames)
+	{
 		ret = ctx->enc->setNumReferenceFrames(ctx->num_reference_frames);
 		TEST_ERROR(ret < 0, "Could not set num reference frames", ret);
 	}
 
-	if(ctx->num_b_frames != (uint32_t) -1 && codingType == NV_VIDEO_CodingH264 ){
+	if(ctx->num_b_frames != (uint32_t) -1 && param->codingType == NV_VIDEO_CodingH264)
+	{
 		ret = ctx->enc->setNumBFrames(ctx->num_b_frames);
 		TEST_ERROR(ret < 0, "Could not set number of B Frames", ret);
 	}
 
 
-	if (codingType == NV_VIDEO_CodingH264 || codingType == NV_VIDEO_CodingHEVC)
+	if(param->codingType == NV_VIDEO_CodingH264 || param->codingType == NV_VIDEO_CodingHEVC)
 	{
 		ret = ctx->enc->setProfile(ctx->profile);
 		TEST_ERROR(ret < 0, "Could not set encoder profile", ret);
 	}
 
-	if( codingType== NV_VIDEO_CodingH264){
+	if(param->codingType== NV_VIDEO_CodingH264)
+	{
 		ret = ctx->enc->setLevel(ctx->level);
 		TEST_ERROR(ret < 0, "Could not set encoder level", ret);
 	}
 
 
-	if (ctx->enableLossless){
+	if (ctx->enableLossless)
+	{
 		ret = ctx->enc->setConstantQp(0);
 		TEST_ERROR(ret < 0, "Could not set encoder constant qp=0", ret);
 
-	}else{
-
+	}
+	else
+	{
 		ret = ctx->enc->setRateControlMode(ctx->ratecontrol);
 		TEST_ERROR(ret < 0, "Could not set encoder rate control mode", ret);
 
@@ -433,8 +451,11 @@ nvmpictx* nvmpi_create_encoder(nvCodingType codingType,nvEncParam * param)
 	TEST_ERROR(ret < 0, "Could not set framerate", ret);
 	
 	//ret = ctx->enc->output_plane.setupPlane(V4L2_MEMORY_USERPTR, ctx->packets_num, false, true);
+#if (OUTPLANE_MEMTYPE == OUTPLANE_MEMTYPE_MMAP)
 	ret = ctx->enc->output_plane.setupPlane(V4L2_MEMORY_MMAP, ctx->packets_num, true, false);
-	//ret = setup_output_dmabuf(ctx,ctx->packets_num);
+#else
+	ret = setup_output_dmabuf(ctx,ctx->packets_num); //V4L2_MEMORY_DMABUF
+#endif
 	TEST_ERROR(ret < 0, "Could not setup output plane", ret);
 
 	ret = ctx->enc->capture_plane.setupPlane(V4L2_MEMORY_MMAP, ctx->packets_num, true, false);
@@ -531,7 +552,7 @@ int nvmpi_encoder_put_frame(nvmpictx* ctx,nvFrame* frame)
 		v4l2_buf.index = ctx->index;
 		ctx->index++;
 		
-		/*
+#if (OUTPLANE_MEMTYPE == OUTPLANE_MEMTYPE_DMA)
 		v4l2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 		v4l2_buf.memory = V4L2_MEMORY_DMABUF;
 		// Map output plane buffer for memory type DMABUF.
@@ -540,7 +561,7 @@ int nvmpi_encoder_put_frame(nvmpictx* ctx,nvFrame* frame)
 		{
 			cerr << "Error while mapping buffer at output plane" << endl;
 		}
-		*/
+#endif
 	}
 	else
 	{
@@ -594,12 +615,14 @@ int nvmpi_encoder_put_frame(nvmpictx* ctx,nvFrame* frame)
 		}
 #endif
 	}
-	/* //for V4L2_MEMORY_DMABUF only
-	for (uint32_t j = 0 ; j < nvBuffer->n_planes ; j++)
+	
+	//for V4L2_MEMORY_DMABUF only
+#if (OUTPLANE_MEMTYPE == OUTPLANE_MEMTYPE_DMA)
+	for (uint32_t j = 0; j < nvBuffer->n_planes; j++)
 	{
 		v4l2_buf.m.planes[j].bytesused = nvBuffer->planes[j].bytesused;
 	}
-	*/
+#endif
 
 	ret = ctx->enc->output_plane.qBuffer(v4l2_buf, NULL);
 	TEST_ERROR(ret < 0, "Error while queueing buffer at output plane", ret);
@@ -654,9 +677,10 @@ int nvmpi_encoder_close(nvmpictx* ctx)
 		//sem_destroy(&ctx.pollthread_sema);
 		//sem_destroy(&ctx.encoderthread_sema);
 	}
-	/*
+	
+#if (OUTPLANE_MEMTYPE == OUTPLANE_MEMTYPE_DMA)	
 	int ret;
-    //if(ctx.output_memory_type == V4L2_MEMORY_DMABUF && ctx.enc)
+    if(ctx->enc)
     {
         for (uint32_t i = 0; i < ctx->enc->output_plane.getNumBuffers(); i++)
         {
@@ -676,7 +700,8 @@ int nvmpi_encoder_close(nvmpictx* ctx)
             }
         }
     }
-    */
+    delete[] ctx->output_plane_fd;
+    #endif
 	
 	delete ctx->enc;
 	delete ctx->pktPool;
